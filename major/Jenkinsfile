@@ -1,0 +1,117 @@
+// Jenkins pipeline for major-docker-update.sh (Docker base image Major LTS update). Repo needs only major-docker-update.sh + this Jenkinsfile
+// (+ config/repositories.csv: Repo_Name,Repo_Link,POC_Name,POC_Email,Token_Name - repositories and their POC in one file).
+// Agent needs: bash 4.3+, git, curl (with SMTP + TLS), jq, awk, sed, base64, python3 + openpyxl. docker only for DOCKER_CHECK.
+//
+// Credentials (Manage Jenkins > Credentials). Change the IDs below to match yours; delete a binding you do not use.
+def CRED = [
+    dockerhub : 'dockerhub-pat',        // Username with password : Docker Hub username / Personal Access Token
+    github    : 'repo-github-token',    // Secret text            : GitHub PAT (contents:write + pull_requests:write)
+    bitbucket : 'bitbucket-api-token',  // Username with password : Atlassian account e-mail / Bitbucket API token
+    smtp      : 'azure-acs-smtp',       // Username with password : Azure Communication Services SMTP username / Entra app secret
+]
+// Optional extra GitHub tokens referenced in the Token_Name column of config/repositories.csv (env var name : credential ID)
+def EXTRA_TOKENS = [
+    // GIT_TOKEN2: 'github-token-2',
+]
+
+pipeline {
+    agent any
+    options {
+        timestamps()
+        disableConcurrentBuilds()
+        timeout(time: 4, unit: 'HOURS')
+        buildDiscarder(logRotator(numToKeepStr: '30', artifactNumToKeepStr: '30'))
+    }
+    // triggers { cron('H 2 * * 1') }   // weekly run
+
+    parameters {
+        string(name: 'REPOSITORIES', defaultValue: '', description: 'Repo_Name values, comma separated. Empty = every row of config/repositories.csv')
+        string(name: 'TARGET_BRANCH', defaultValue: 'dev,main,master', description: 'SOURCE branch(es) = BRANCH_NAME: the first one that exists in each repo is updated and receives the PR')
+        string(name: 'FEATURE_BRANCH', defaultValue: '', description: 'New feature branch with the changes (shown as Target branch in the report). Empty = dockerfile-auto-patch')
+        booleanParam(name: 'TEST_MODE', defaultValue: true, description: 'Update + report only: NO push, NO PR, NO e-mail (previews in Vulnerability-Reports/outbox-*)')
+        booleanParam(name: 'DRY_RUN', defaultValue: false, description: 'Do not modify any Dockerfile (report the available updates only)')
+        booleanParam(name: 'PUSH_CHANGES', defaultValue: true, description: 'Push the feature branch (false = commit locally only: no push, no PR, no POC mail)')
+        booleanParam(name: 'CREATE_PR', defaultValue: true, description: 'Open the pull request after pushing the feature branch')
+        booleanParam(name: 'SEND_EMAIL', defaultValue: true, description: 'Send POC and team e-mails')
+        booleanParam(name: 'DOCKER_CHECK', defaultValue: false, description: 'Also run docker buildx build --check on modified Dockerfiles')
+        booleanParam(name: 'DEBUG', defaultValue: false, description: 'Verbose (secret-free) logging')
+    }
+
+    environment {
+        // Non-secret settings. SMTP_FROM / MAIL_TO / MAIL_CC can also come from global properties (Manage Jenkins > System).
+        SMTP_HOST        = 'smtp.azurecomm.net'
+        SMTP_PORT        = '587'
+        SMTP_FROM        = "${env.SMTP_FROM ?: 'DoNotReply@your-verified-domain.example'}"
+        MAIL_TO          = "${env.MAIL_TO ?: ''}"
+        MAIL_CC          = "${env.MAIL_CC ?: ''}"
+        GIT_USERNAME     = 'Automation Version-Update'
+        GIT_EMAIL        = 'automation@your-company.example'
+        REPORT_ROOT      = "${WORKSPACE}/Vulnerability-Reports"
+    }
+
+    stages {
+        stage('Validate') {
+            steps {
+                script {
+                    if (params.REPOSITORIES && !(params.REPOSITORIES ==~ /^[A-Za-z0-9._, -]*$/)) { error 'REPOSITORIES contains unsupported characters' }
+                    if (params.TARGET_BRANCH && !(params.TARGET_BRANCH ==~ /^[A-Za-z0-9._\/, -]+$/)) { error 'TARGET_BRANCH contains unsupported characters' }
+                    if (params.FEATURE_BRANCH && !(params.FEATURE_BRANCH ==~ /^[A-Za-z0-9._\/-]+$/)) { error 'FEATURE_BRANCH contains unsupported characters' }
+                }
+                sh '''#!/bin/bash
+                    set -eu
+                    missing=""
+                    for c in git curl jq awk sed base64 python3; do command -v "$c" >/dev/null 2>&1 || missing="$missing $c"; done
+                    [ -z "$missing" ] || { echo "Missing tools on this agent:$missing" >&2; exit 2; }
+                    python3 -c 'import openpyxl' || { echo "python3 module openpyxl missing: pip3 install openpyxl" >&2; exit 2; }
+                    curl -V | grep -qw smtp || { echo "curl on this agent has no SMTP support" >&2; exit 2; }
+                    bash -n major-docker-update.sh
+                    test -f config/repositories.csv
+                    rm -rf repos Vulnerability-Reports && mkdir -p repos Vulnerability-Reports
+                '''
+            }
+        }
+
+        stage('Docker image Major LTS update') {
+            steps {
+                script {
+                    def bindings = [
+                        usernamePassword(credentialsId: CRED.dockerhub, usernameVariable: 'DOCKERHUB_USERNAME', passwordVariable: 'DOCKERHUB_PAT'),
+                        string(credentialsId: CRED.github, variable: 'REPO_GITHUB_TOKEN'),
+                        usernamePassword(credentialsId: CRED.bitbucket, usernameVariable: 'BITBUCKET_USER', passwordVariable: 'BITBUCKET_PASSWORD'),
+                        usernamePassword(credentialsId: CRED.smtp, usernameVariable: 'SMTP_USERNAME', passwordVariable: 'SMTP_PASSWORD'),
+                    ] + EXTRA_TOKENS.collect { name, id -> string(credentialsId: id, variable: name) }
+                    def entry = 'major-docker-update.sh'
+                    withCredentials(bindings) {
+                        // TARGET_BRANCH is passed explicitly: in multibranch jobs Jenkins sets BRANCH_NAME to THIS repo's branch.
+                        withEnv(["TARGET_BRANCH=${params.TARGET_BRANCH}", "BRANCH_NAME=${params.TARGET_BRANCH}",
+                                 "FEATURE_BRANCH=${params.FEATURE_BRANCH}", "REPOSITORIES=${params.REPOSITORIES}",
+                                 "TEST_MODE=${params.TEST_MODE}", "PUSH_CHANGES=${params.PUSH_CHANGES}", "DRY_RUN=${params.DRY_RUN}", "CREATE_PR=${params.CREATE_PR}",
+                                 "SEND_POC_EMAIL=${params.SEND_EMAIL}", "SEND_TEAM_EMAIL=${params.SEND_EMAIL}",
+                                 "DOCKER_CHECK=${params.DOCKER_CHECK}", "DEBUG=${params.DEBUG}", "SCRIPT=${entry}"]) {
+                            // an empty FEATURE_BRANCH / TARGET_BRANCH means "use the script default"
+                            def rc = sh(returnStatus: true, script: '''#!/bin/bash
+                                set -o pipefail
+                                [ -n "$FEATURE_BRANCH" ] || unset FEATURE_BRANCH
+                                [ -n "$TARGET_BRANCH" ] || unset TARGET_BRANCH BRANCH_NAME
+                                bash "$SCRIPT" 2>&1 | tee "Vulnerability-Reports/console-${SCRIPT%.sh}.log"
+                            ''')
+                            if (rc == 1) { unstable('Finished with failures (repository / image / PR / e-mail) - see the reports') }
+                            else if (rc != 0) { error "${entry} failed: setup or global prerequisite error (exit ${rc})" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            // reports are archived even when PR or e-mail steps failed
+            archiveArtifacts artifacts: 'Vulnerability-Reports/**/*.txt, Vulnerability-Reports/*.xlsx, Vulnerability-Reports/*.zip, Vulnerability-Reports/**/*.eml, Vulnerability-Reports/*.log',
+                             allowEmptyArchive: true, fingerprint: true
+        }
+        cleanup {
+            sh 'rm -rf repos && mkdir -p repos'   // no application source code is left on the agent
+        }
+    }
+}

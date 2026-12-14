@@ -1,0 +1,7 @@
+Repo_Name,Repo_Link,POC_Name,POC_Email,Token_Name
+dotnetcore,https://github.com/pvnakum7/dotnetcore-mcr-multistage-dockerfile.git,dotnet POC,pvnakum7@gmail.com,REPO_GITHUB_TOKEN
+docker-master,https://github.com/marceloboeira/rust-elm/tree/master/docker.git,Another POC,pvnakum7@gmail.com,REPO_GITHUB_TOKEN
+colab_remote_file,https://github.com/DSkrubber/colab_remote_file_sync_and_executor.git,Team Lead,pvnakum7@gmail.com,REPO_GITHUB_TOKEN
+white-label,https://github.com/giwiro/white-rabbit.git,Team Lead,pvnakum7@gmail.com,REPO_GITHUB_TOKEN
+laravel-vuejs,https://github.com/nimatrazmjo/laravel-vuejs-docker.git,Team Lead,pvnakum7@gmail.com,REPO_GITHUB_TOKEN
+nodejs,https://github.com/PrudviBA/docker-nodejs-multistage-build-demo.git,paras,pvnakum7@gmail.com,REPO_GITHUB_TOKEN
